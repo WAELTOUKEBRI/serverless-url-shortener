@@ -1,0 +1,12 @@
+# Terraform: never commit state or local working files
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+terraform/build/
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
