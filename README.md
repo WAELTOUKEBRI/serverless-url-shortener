@@ -1,5 +1,7 @@
 # Serverless URL Shortener (AWS Lambda + API Gateway + DynamoDB, Terraform)
 
+[![CI](https://github.com/WAELTOUKEBRI/serverless-url-shortener/actions/workflows/ci.yml/badge.svg)](https://github.com/WAELTOUKEBRI/serverless-url-shortener/actions/workflows/ci.yml)
+
 A small serverless API that shortens URLs, built to practise the serverless part of my AWS labs as real, reproducible code.
 
 ```
@@ -41,7 +43,19 @@ terraform apply -var-file=localstack.tfvars -auto-approve
 terraform destroy -var-file=localstack.tfvars -auto-approve
 ```
 
+## CI pipeline (GitHub Actions)
+
+Every push runs three jobs:
+
+| Job | What it does |
+|---|---|
+| `checks` | Ruff lint and format check, unit tests, `terraform fmt` and `terraform validate` |
+| `security` | Gitleaks on the **full git history**, Trivy misconfiguration scan of the Terraform (fails on HIGH/CRITICAL) |
+| `e2e` | Starts LocalStack, `terraform apply`, runs the end-to-end smoke test, then `terraform destroy` |
+
+Supply chain: every action is pinned to a full commit SHA and every tool image to a fixed version, because version tags can be rewritten (as in the March 2026 `trivy-action` compromise).
+
 ## Status
 
-- Unit tests and the end-to-end smoke test run against LocalStack.
+- Unit tests and the end-to-end smoke test run against LocalStack, locally and in CI.
 - Not yet deployed to a real AWS account.

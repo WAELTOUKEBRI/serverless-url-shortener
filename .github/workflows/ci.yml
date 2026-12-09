@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Supply chain: every action is pinned to a full commit SHA (tags can be rewritten,
+# as in the March 2026 trivy-action compromise) and every tool image to a fixed version.
+env:
+  TRIVY_IMAGE: aquasec/trivy:0.76.2
+  GITLEAKS_IMAGE: zricethezav/gitleaks:v8.30.1
+
+jobs:
+  checks:
+    name: Lint, tests and Terraform validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Ruff
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Unit tests
+        run: pytest -q
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform fmt and validate
+        working-directory: terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+
+  security:
+    name: Secret and IaC scanning
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history, so Gitleaks scans every commit
+
+      - name: Gitleaks (full git history)
+        run: docker run --rm -v "$PWD":/src "$GITLEAKS_IMAGE" detect --source /src --redact --verbose
+
+      - name: Trivy misconfiguration scan (Terraform)
+        run: >
+          docker run --rm -v "$PWD":/src "$TRIVY_IMAGE"
+          config --severity HIGH,CRITICAL --exit-code 1 /src/terraform
+
+  e2e:
+    name: Deploy to LocalStack and smoke test
+    needs: [checks, security]
+    # Needs the LOCALSTACK_AUTH_TOKEN secret, which pull requests from forks do not get.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+
+      - name: Start LocalStack
+        env:
+          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+        run: |
+          docker run -d --name localstack -p 4566:4566 \
+            -e LOCALSTACK_AUTH_TOKEN \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            localstack/localstack:latest
+          for i in $(seq 1 60); do
+            curl -fs http://localhost:4566/_localstack/health > /dev/null && break
+            sleep 2
+          done
+          curl -fsS http://localhost:4566/_localstack/health | head -c 300; echo
+
+      - name: Terraform apply
+        working-directory: terraform
+        run: |
+          terraform init -input=false
+          terraform apply -var-file=localstack.tfvars -auto-approve -input=false
+
+      - name: Smoke test (retries while the Lambda runtime warms up)
+        working-directory: terraform
+        run: |
+          url="$(terraform output -raw base_url)"
+          for attempt in 1 2 3; do
+            ../scripts/smoke_test.sh "$url" && exit 0
+            echo "Attempt $attempt failed, retrying in 20 s"
+            sleep 20
+          done
+          exit 1
+
+      - name: LocalStack logs
+        if: failure()
+        run: docker logs --tail 200 localstack
+
+      - name: Terraform destroy
+        if: always()
+        working-directory: terraform
+        run: terraform destroy -var-file=localstack.tfvars -auto-approve -input=false
